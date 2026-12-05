@@ -1,0 +1,5 @@
+# 仓库里一律用 LF：shell 脚本和 pbxproj 在 macOS runner 上必须拿到 LF。
+* text=auto eol=lf
+
+*.png binary
+*.ipa binary
