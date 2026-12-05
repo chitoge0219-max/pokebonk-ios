@@ -29,6 +29,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # 注意：本 workflow 全程避免在 `set -o pipefail` 下使用
+      # `cmd | head`、`cmd | grep -q` 这类会提前关闭管道的写法 ——
+      # 上游进程收到 SIGPIPE 会让整个脚本以 134 中断。
+      # 所有输出都先收进变量，再做纯字符串匹配。
+
       - name: Select and verify Xcode 27.1
         id: xcode
         run: |
@@ -50,7 +55,10 @@ jobs:
             if [ ! -d "${path}" ]; then
               continue
             fi
-            version="$("${path}/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | head -n1 | awk '{print $2}')"
+            # 优先从 bundle 的 Info.plist 读版本，不启动 xcodebuild。
+            version="$(/usr/libexec/PlistBuddy \
+              -c 'Print :CFBundleShortVersionString' \
+              "${path}/Contents/Info.plist" 2>/dev/null || true)"
             echo "  ${path} -> ${version:-<读取失败>}"
             if [ "${version}" = "${XCODE_VERSION}" ] && [ -z "${SELECTED}" ]; then
               SELECTED="${path}"
@@ -62,11 +70,13 @@ jobs:
             exit 1
           fi
 
+          echo "选中：${SELECTED}"
           sudo xcode-select -s "${SELECTED}"
 
-          ACTUAL_VERSION="$(xcodebuild -version | head -n1 | awk '{print $2}')"
-          ACTUAL_BUILD="$(xcodebuild -version | sed -n '2p' | awk '{print $3}')"
-          ACTUAL_PATH="$(xcode-select -p)"
+          RAW="$(xcodebuild -version 2>&1 || true)"
+          ACTUAL_VERSION="$(printf '%s\n' "${RAW}" | awk 'NR==1 {print $2}')"
+          ACTUAL_BUILD="$(printf '%s\n' "${RAW}" | awk 'NR==2 {print $3}')"
+          ACTUAL_PATH="$(xcode-select -p 2>&1 || true)"
 
           echo "=== 已选中 ==="
           echo "Xcode version : ${ACTUAL_VERSION}"
@@ -88,14 +98,18 @@ jobs:
       - name: Verify iOS 27.1 SDK is available
         run: |
           set -euo pipefail
+          SDKS="$(xcodebuild -showsdks 2>&1 || true)"
           echo "可用的 iOS SDK："
-          xcodebuild -showsdks | grep -i "iphoneos" || true
+          printf '%s\n' "${SDKS}" | awk '/iphoneos/'
 
-          if ! xcodebuild -showsdks | grep -q "${IOS_SDK}"; then
-            echo "::error::找不到 ${IOS_SDK} SDK"
-            exit 1
-          fi
-          echo "✓ ${IOS_SDK} 已确认"
+          # 纯字符串匹配，不用 grep -q，避免上游 SIGPIPE。
+          case "${SDKS}" in
+            *"${IOS_SDK}"*) echo "✓ ${IOS_SDK} 已确认" ;;
+            *)
+              echo "::error::找不到 ${IOS_SDK} SDK"
+              exit 1
+              ;;
+          esac
 
       - name: Prepare app icon
         run: |
@@ -114,33 +128,33 @@ jobs:
 
       - name: Build (unsigned, iOS 27.1 SDK)
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          # 日志先写文件，再单独取退出码：
+          # 直接 `xcodebuild | xcbeautify` 会让 xcodebuild 的退出码被管道吞掉。
+          xcodebuild build \
+            -project "${PROJECT}" \
+            -scheme "${SCHEME}" \
+            -configuration Release \
+            -sdk "${IOS_SDK}" \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            > build.log 2>&1
+          STATUS=$?
+
           # xcbeautify 只是让日志好看；没装就直接输出原始日志。
           if command -v xcbeautify >/dev/null 2>&1; then
-            xcodebuild build \
-              -project "${PROJECT}" \
-              -scheme "${SCHEME}" \
-              -configuration Release \
-              -sdk "${IOS_SDK}" \
-              -destination "generic/platform=iOS" \
-              -derivedDataPath build \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGN_IDENTITY="" \
-              CODE_SIGN_ENTITLEMENTS="" \
-              | xcbeautify
+            xcbeautify < build.log || cat build.log
           else
-            xcodebuild build \
-              -project "${PROJECT}" \
-              -scheme "${SCHEME}" \
-              -configuration Release \
-              -sdk "${IOS_SDK}" \
-              -destination "generic/platform=iOS" \
-              -derivedDataPath build \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGN_IDENTITY="" \
-              CODE_SIGN_ENTITLEMENTS=""
+            cat build.log
+          fi
+
+          if [ "${STATUS}" -ne 0 ]; then
+            echo "::error::xcodebuild 失败，退出码 ${STATUS}"
+            exit "${STATUS}"
           fi
 
       - name: Confirm SDK used in the built app
@@ -177,7 +191,7 @@ jobs:
           zip -qry "${IPA_NAME}" Payload
           ls -lh "${IPA_NAME}"
           echo "=== IPA 内容 ==="
-          unzip -l "${IPA_NAME}" | head -20
+          unzip -l "${IPA_NAME}"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
