@@ -12,7 +12,8 @@ concurrency:
 jobs:
   build:
     name: Build with Xcode 27.1 (iOS 27.1 SDK)
-    # xcode-27 镜像默认 Xcode 即 27.1 (27A9275)，自带 iphoneos27.1 SDK
+    # xcode-27 镜像同时装有 Xcode 27.0 / 27.1 / 27.2；
+    # 镜像滚动更新后默认版本会变，所以下面显式选中 27.1。
     runs-on: xcode-27
     timeout-minutes: 20
 
@@ -28,15 +29,46 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Verify Xcode is exactly 27.1
+      - name: Select and verify Xcode 27.1
         id: xcode
         run: |
           set -euo pipefail
+
+          echo "=== runner 上已安装的 Xcode ==="
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+
+          # runner 镜像会滚动更新，默认 Xcode 不保证是 27.1，
+          # 所以这里显式选中，而不是依赖 xcode-select 的默认值。
+          CANDIDATES=(
+            "/Applications/Xcode_${XCODE_VERSION}.app"
+            "/Applications/Xcode_${XCODE_VERSION}.0.app"
+            "/Applications/Xcode.app"
+          )
+
+          SELECTED=""
+          for path in "${CANDIDATES[@]}"; do
+            if [ ! -d "${path}" ]; then
+              continue
+            fi
+            version="$("${path}/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | head -n1 | awk '{print $2}')"
+            echo "  ${path} -> ${version:-<读取失败>}"
+            if [ "${version}" = "${XCODE_VERSION}" ] && [ -z "${SELECTED}" ]; then
+              SELECTED="${path}"
+            fi
+          done
+
+          if [ -z "${SELECTED}" ]; then
+            echo "::error::runner 上找不到 Xcode ${XCODE_VERSION}，无法按要求用 iOS ${XCODE_VERSION} SDK 编译"
+            exit 1
+          fi
+
+          sudo xcode-select -s "${SELECTED}"
 
           ACTUAL_VERSION="$(xcodebuild -version | head -n1 | awk '{print $2}')"
           ACTUAL_BUILD="$(xcodebuild -version | sed -n '2p' | awk '{print $3}')"
           ACTUAL_PATH="$(xcode-select -p)"
 
+          echo "=== 已选中 ==="
           echo "Xcode version : ${ACTUAL_VERSION}"
           echo "Xcode build   : ${ACTUAL_BUILD}"
           echo "Developer dir : ${ACTUAL_PATH}"
