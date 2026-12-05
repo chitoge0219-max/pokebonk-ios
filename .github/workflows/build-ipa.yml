@@ -1,0 +1,151 @@
+name: Build Unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build with Xcode 27.1 (iOS 27.1 SDK)
+    # xcode-27 镜像默认 Xcode 即 27.1 (27A9275)，自带 iphoneos27.1 SDK
+    runs-on: xcode-27
+    timeout-minutes: 20
+
+    env:
+      SCHEME: PokebonkApp
+      PROJECT: PokebonkApp.xcodeproj
+      XCODE_VERSION: "27.1"
+      EXPECTED_BUILD: "27A9275"
+      IOS_SDK: "iphoneos27.1"
+      IPA_NAME: Pokebonk-unsigned.ipa
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify Xcode is exactly 27.1
+        id: xcode
+        run: |
+          set -euo pipefail
+
+          ACTUAL_VERSION="$(xcodebuild -version | head -n1 | awk '{print $2}')"
+          ACTUAL_BUILD="$(xcodebuild -version | sed -n '2p' | awk '{print $3}')"
+          ACTUAL_PATH="$(xcode-select -p)"
+
+          echo "Xcode version : ${ACTUAL_VERSION}"
+          echo "Xcode build   : ${ACTUAL_BUILD}"
+          echo "Developer dir : ${ACTUAL_PATH}"
+
+          if [ "${ACTUAL_VERSION}" != "${XCODE_VERSION}" ]; then
+            echo "::error::期望 Xcode ${XCODE_VERSION}，实际是 ${ACTUAL_VERSION}"
+            exit 1
+          fi
+          if [ "${ACTUAL_BUILD}" != "${EXPECTED_BUILD}" ]; then
+            echo "::error::期望 build ${EXPECTED_BUILD}，实际是 ${ACTUAL_BUILD}"
+            exit 1
+          fi
+
+          echo "version=${ACTUAL_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build=${ACTUAL_BUILD}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify iOS 27.1 SDK is available
+        run: |
+          set -euo pipefail
+          echo "可用的 iOS SDK："
+          xcodebuild -showsdks | grep -i "iphoneos" || true
+
+          if ! xcodebuild -showsdks | grep -q "${IOS_SDK}"; then
+            echo "::error::找不到 ${IOS_SDK} SDK"
+            exit 1
+          fi
+          echo "✓ ${IOS_SDK} 已确认"
+
+      - name: Prepare app icon
+        run: |
+          set -euo pipefail
+          ICON_DIR="PokebonkApp/Assets.xcassets/AppIcon.appiconset"
+          # sips 放大到 1024×1024，AppIcon 需要这个尺寸
+          sips -z 1024 1024 assets-src/icon-512.png \
+            --out "${ICON_DIR}/icon-1024.png" >/dev/null
+          echo "图标已生成："
+          sips -g pixelWidth -g pixelHeight "${ICON_DIR}/icon-1024.png"
+
+      - name: Build (unsigned, iOS 27.1 SDK)
+        run: |
+          set -euo pipefail
+          # xcbeautify 只是让日志好看；没装就直接输出原始日志。
+          if command -v xcbeautify >/dev/null 2>&1; then
+            xcodebuild build \
+              -project "${PROJECT}" \
+              -scheme "${SCHEME}" \
+              -configuration Release \
+              -sdk "${IOS_SDK}" \
+              -destination "generic/platform=iOS" \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGN_ENTITLEMENTS="" \
+              | xcbeautify
+          else
+            xcodebuild build \
+              -project "${PROJECT}" \
+              -scheme "${SCHEME}" \
+              -configuration Release \
+              -sdk "${IOS_SDK}" \
+              -destination "generic/platform=iOS" \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGN_ENTITLEMENTS=""
+          fi
+
+      - name: Confirm SDK used in the built app
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/${SCHEME}.app"
+          if [ ! -d "${APP}" ]; then
+            echo "::error::找不到构建产物 ${APP}"
+            exit 1
+          fi
+
+          echo "=== 二进制架构 ==="
+          lipo -info "${APP}/${SCHEME}"
+
+          echo "=== SDK 版本 (DTPlatformVersion / DTSDKName) ==="
+          /usr/libexec/PlistBuddy -c "Print :DTPlatformVersion" "${APP}/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :DTSDKName" "${APP}/Info.plist"
+
+          SDK_NAME="$(/usr/libexec/PlistBuddy -c "Print :DTSDKName" "${APP}/Info.plist")"
+          if [ "${SDK_NAME}" != "${IOS_SDK}" ]; then
+            echo "::error::产物 SDK 是 ${SDK_NAME}，期望 ${IOS_SDK}"
+            exit 1
+          fi
+          echo "✓ 产物确认由 ${IOS_SDK} 编译"
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/${SCHEME}.app"
+          rm -rf Payload "${IPA_NAME}"
+          mkdir -p Payload
+          cp -R "${APP}" Payload/
+          # IPA 就是 Payload/ 目录的 zip，压缩方式需为 stored 或 deflate
+          zip -qry "${IPA_NAME}" Payload
+          ls -lh "${IPA_NAME}"
+          echo "=== IPA 内容 ==="
+          unzip -l "${IPA_NAME}" | head -20
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pokebonk-unsigned-ipa
+          path: ${{ env.IPA_NAME }}
+          if-no-files-found: error
+          retention-days: 30
