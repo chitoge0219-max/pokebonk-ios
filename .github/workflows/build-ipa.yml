@@ -69,11 +69,16 @@ jobs:
         run: |
           set -euo pipefail
           ICON_DIR="PokebonkApp/Assets.xcassets/AppIcon.appiconset"
-          # sips 放大到 1024×1024，AppIcon 需要这个尺寸
-          sips -z 1024 1024 assets-src/icon-512.png \
+          # 图标直接从站点取，仓库里不存二进制文件。
+          # AppIcon 必须是 1024×1024 且不含 alpha，sips 负责放大。
+          curl -fsSL --retry 3 --max-time 60 \
+            "https://pokebonk.com/icons/icon-512.png" \
+            -o "${ICON_DIR}/icon-512.png"
+          sips -z 1024 1024 "${ICON_DIR}/icon-512.png" \
             --out "${ICON_DIR}/icon-1024.png" >/dev/null
+          rm -f "${ICON_DIR}/icon-512.png"
           echo "图标已生成："
-          sips -g pixelWidth -g pixelHeight "${ICON_DIR}/icon-1024.png"
+          sips -g pixelWidth -g pixelHeight -g hasAlpha "${ICON_DIR}/icon-1024.png"
 
       - name: Build (unsigned, iOS 27.1 SDK)
         run: |
