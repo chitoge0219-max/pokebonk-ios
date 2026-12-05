@@ -29,28 +29,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Diagnose runner toolchain
-        run: |
-          # 诊断信息写成 annotation，这样不登录也能通过公开 API 读到。
-          # 本步骤永远 exit 0，不影响后续构建。
-          diag() { echo "::notice title=diag::[${1}] ${2}"; }
-
-          diag "os"        "$(sw_vers 2>&1 | tr '\n' ' ')"
-          diag "runner"    "${RUNNER_OS} ${RUNNER_ARCH} image=${ImageOS:-?}/${ImageVersion:-?}"
-          diag "xcode-select-p" "$(xcode-select -p 2>&1)"
-          diag "xcodebuild"    "$(xcodebuild -version 2>&1 | tr '\n' ' ')"
-          diag "apps"      "$(ls -d /Applications/Xcode*.app 2>&1 | tr '\n' ' ')"
-          diag "sdks"      "$(xcodebuild -showsdks 2>&1 | grep -i iphoneos | tr '\n' ' ')"
-
-          # 逐个探测每个 Xcode.app 的版本
-          for app in /Applications/Xcode*.app; do
-            [ -d "${app}" ] || continue
-            v="$("${app}/Contents/Developer/usr/bin/xcodebuild" -version 2>&1 | head -n1)"
-            diag "probe ${app}" "${v}"
-          done
-
-          exit 0
-
       - name: Select and verify Xcode 27.1
         id: xcode
         run: |
